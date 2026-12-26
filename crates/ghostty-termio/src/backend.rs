@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
+use ghostty_apprt::runtime_api::WriteOrigin;
 use ghostty_renderer::size::{GridSize, ScreenSize};
 use ghostty_terminal::terminal::Terminal;
 
 use crate::{
     exec::{self, Exec},
+    external::{self, External},
     sinks::SurfaceMailbox,
     state::SharedState,
     termio::Output,
@@ -17,6 +19,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Exec,
+    External,
 }
 
 /// Configuration for the various backend types.
@@ -28,6 +31,7 @@ pub enum Config {
 /// Backend implementations.
 pub enum Backend {
     Exec(Exec),
+    External(External),
 }
 
 impl Backend {
@@ -40,12 +44,14 @@ impl Backend {
     pub fn kind(&self) -> Kind {
         match self {
             Backend::Exec(_) => Kind::Exec,
+            Backend::External(_) => Kind::External,
         }
     }
 
     pub fn init_terminal(&mut self, t: &mut Terminal) {
         match self {
             Backend::Exec(e) => e.init_terminal(t),
+            Backend::External(_) => {}
         }
     }
 
@@ -61,18 +67,21 @@ impl Backend {
                 surface_mailbox,
                 renderer_state,
             )?)),
+            Backend::External(_) => Ok(ThreadData::External(external::ThreadData)),
         }
     }
 
     pub fn thread_exit(&mut self, td: &mut ThreadData) {
         match (self, td) {
             (Backend::Exec(e), ThreadData::Exec(td)) => e.thread_exit(td),
+            _ => {}
         }
     }
 
     pub fn focus_gained(&mut self, td: &mut ThreadData, focused: bool) {
         match (self, td) {
             (Backend::Exec(e), ThreadData::Exec(td)) => e.focus_gained(td, focused),
+            _ => {}
         }
     }
 
@@ -83,12 +92,23 @@ impl Backend {
     ) -> Result<(), exec::Error> {
         match self {
             Backend::Exec(e) => e.resize(grid_size, screen_size),
+            Backend::External(_) => Ok(()),
         }
     }
 
     pub fn queue_write(&mut self, td: &mut ThreadData, data: &[u8], linefeed: bool) {
         match (self, td) {
             (Backend::Exec(e), ThreadData::Exec(td)) => e.queue_write(td, data, linefeed),
+            (Backend::External(e), _) => e.queue_write(data, linefeed, WriteOrigin::Reply),
+            _ => {}
+        }
+    }
+
+    /// See `Termio::queue_input`.
+    pub fn queue_input(&mut self, td: &mut ThreadData, data: &[u8], linefeed: bool) {
+        match (self, td) {
+            (Backend::External(e), _) => e.queue_write(data, linefeed, WriteOrigin::Input),
+            (b, td) => b.queue_write(td, data, linefeed),
         }
     }
 }
@@ -96,24 +116,28 @@ impl Backend {
 /// Termio thread data. See `termio::ThreadData` for docs.
 pub enum ThreadData {
     Exec(exec::ThreadData),
+    External(external::ThreadData),
 }
 
 impl ThreadData {
     pub fn kind(&self) -> Kind {
         match self {
             ThreadData::Exec(_) => Kind::Exec,
+            ThreadData::External(_) => Kind::External,
         }
     }
 
-    pub fn as_exec(&self) -> &exec::ThreadData {
+    pub fn as_exec(&self) -> Option<&exec::ThreadData> {
         match self {
-            ThreadData::Exec(e) => e,
+            ThreadData::Exec(e) => Some(e),
+            ThreadData::External(_) => None,
         }
     }
 
-    pub fn as_exec_mut(&mut self) -> &mut exec::ThreadData {
+    pub fn as_exec_mut(&mut self) -> Option<&mut exec::ThreadData> {
         match self {
-            ThreadData::Exec(e) => e,
+            ThreadData::Exec(e) => Some(e),
+            ThreadData::External(_) => None,
         }
     }
 

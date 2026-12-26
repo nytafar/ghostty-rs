@@ -159,6 +159,13 @@ impl Mailbox {
     }
 }
 
+impl Mailbox {
+    /// Wake the app loop without a message, for a tick.
+    pub(crate) fn wake(&self) {
+        self.waker.wake();
+    }
+}
+
 impl AppMailbox<SurfaceId> for Mailbox {
     fn push_surface_message(
         &self,
@@ -581,6 +588,11 @@ impl CoreApp for App {
     fn tick(&self, rt: &dyn RtApp) -> Result<(), CoreError> {
         // Drain our mailbox
         self.drain_mailbox(rt);
+
+        // Surfaces fed from outside queue what did not fit; there is room now.
+        for surface in self.state.surfaces() {
+            surface.flush_output();
+        }
         Ok(())
     }
 

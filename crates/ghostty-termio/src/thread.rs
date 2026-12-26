@@ -239,6 +239,7 @@ impl Thread {
             self.sync_reset_deadline,
             match &td.backend {
                 BackendThreadData::Exec(e) => e.next_deadline(),
+                BackendThreadData::External(e) => e.next_deadline(),
             },
         ]
         .into_iter()
@@ -279,27 +280,28 @@ impl Thread {
                 fd: self.stop.as_fd(),
                 write: false,
             });
-            let exec = td.backend.as_exec();
-            if let Some(fd) = exec.process_fd() {
-                interests.push(Interest {
-                    token: TOKEN_PROCESS,
-                    fd,
-                    write: false,
-                });
-            }
-            if let Some(fd) = exec.flatpak_fd() {
-                interests.push(Interest {
-                    token: TOKEN_FLATPAK,
-                    fd,
-                    write: false,
-                });
-            }
-            if exec.wants_write() {
-                interests.push(Interest {
-                    token: TOKEN_PTY_OUT,
-                    fd: exec.pty_fd(),
-                    write: true,
-                });
+            if let Some(exec) = td.backend.as_exec() {
+                if let Some(fd) = exec.process_fd() {
+                    interests.push(Interest {
+                        token: TOKEN_PROCESS,
+                        fd,
+                        write: false,
+                    });
+                }
+                if let Some(fd) = exec.flatpak_fd() {
+                    interests.push(Interest {
+                        token: TOKEN_FLATPAK,
+                        fd,
+                        write: false,
+                    });
+                }
+                if exec.wants_write() {
+                    interests.push(Interest {
+                        token: TOKEN_PTY_OUT,
+                        fd: exec.pty_fd(),
+                        write: true,
+                    });
+                }
             }
 
             if let Err(err) = reactor.wait(&interests, timeout, &mut ready) {
@@ -322,14 +324,16 @@ impl Thread {
                 self.drain_mailbox(io, td);
             }
 
-            if ready.contains(&TOKEN_PROCESS) {
-                td.backend.as_exec_mut().on_process_ready(None);
-            }
-            if ready.contains(&TOKEN_FLATPAK) {
-                td.backend.as_exec_mut().on_flatpak_ready();
-            }
-            if ready.contains(&TOKEN_PTY_OUT) {
-                td.backend.as_exec_mut().flush_writes();
+            if let Some(exec) = td.backend.as_exec_mut() {
+                if ready.contains(&TOKEN_PROCESS) {
+                    exec.on_process_ready(None);
+                }
+                if ready.contains(&TOKEN_FLATPAK) {
+                    exec.on_flatpak_ready();
+                }
+                if ready.contains(&TOKEN_PTY_OUT) {
+                    exec.flush_writes();
+                }
             }
 
             self.run_timers(io, td, Instant::now());
@@ -337,7 +341,9 @@ impl Thread {
     }
 
     fn run_timers(&mut self, io: &mut Termio, td: &mut ThreadData, now: Instant) {
-        td.backend.as_exec_mut().on_timer(now);
+        if let Some(exec) = td.backend.as_exec_mut() {
+            exec.on_timer(now);
+        }
 
         if self.sync_reset_deadline.is_some_and(|d| now >= d) {
             self.sync_reset_deadline = None;
@@ -394,6 +400,7 @@ impl Thread {
                 Message::LinefeedMode(v) => self.flags.linefeed_mode = v,
                 Message::Focused(v) => io.focus_gained(td, v),
                 Message::Write(w) => io.queue_write(td, w.slice(), self.flags.linefeed_mode),
+                Message::Input(w) => io.queue_input(td, w.slice(), self.flags.linefeed_mode),
             }
         }
 

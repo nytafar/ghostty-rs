@@ -221,6 +221,14 @@ fn init_graphics_api(
         .map_err(|e| format!("failed to initialize the Metal renderer: {e}").into())
 }
 
+/// What the surface writes is the person's (gjetr: see `IoMessage::Input`).
+fn as_input(msg: IoMessage) -> IoMessage {
+    match msg {
+        IoMessage::Write(w) => IoMessage::Input(w),
+        other => other,
+    }
+}
+
 /// Font state of the surface.
 pub struct FontState {
     /// The key of the font grid we hold a reference on.
@@ -261,6 +269,11 @@ pub struct Surface {
     /// The render state (terminal + preedit + mouse) behind the renderer
     /// mutex (`renderer_state.mutex` in Zig).
     pub(crate) renderer_state: SharedState,
+    /// Where the program's output goes in (`Termio::output`); an embedder
+    /// with an external backend feeds it on the main thread.
+    output: Arc<ghostty_termio::termio::Output>,
+    /// The program runs elsewhere (`RtSurface::external_io`).
+    external: bool,
 
     /// The renderer thread.
     pub(crate) renderer_handle: RendererHandle,
@@ -485,13 +498,22 @@ impl Surface {
                 ecfg.restore_rlimit = global::state().rlimits.nofile;
             }
 
-            let exec = Exec::new(ecfg)?;
-            let args = exec.args().to_vec();
+            let (backend, args) = match rt_surface.external_io() {
+                Some(sink) => (
+                    Backend::External(ghostty_termio::External::new(sink)),
+                    vec![],
+                ),
+                None => {
+                    let exec = Exec::new(ecfg)?;
+                    let args = exec.args().to_vec();
+                    (Backend::Exec(exec), args)
+                }
+            };
             let termio = Termio::init(IoOptions {
                 size,
                 full_config: &config,
                 config: IoDerivedConfig::new(&config),
-                backend: Backend::Exec(exec),
+                backend,
                 mailbox: io_mailbox.clone(),
                 renderer_wakeup,
                 renderer_mailbox: Arc::clone(&renderer_link) as Arc<dyn RendererMailbox>,
@@ -500,6 +522,7 @@ impl Surface {
             (termio, args)
         };
         let renderer_state = Arc::clone(termio.renderer_state());
+        let output = Arc::clone(termio.output());
 
         // Create the renderer thread
         let mut render_thread = ghostty_renderer::Thread::new(
@@ -534,6 +557,8 @@ impl Surface {
             }),
             renderer,
             renderer_state,
+            output,
+            external: rt_surface.external_io().is_some(),
             renderer_handle,
             renderer_thread: RefCell::new(None),
             io_mailbox,
@@ -659,6 +684,28 @@ impl Surface {
         self.id
     }
 
+    /// The program's output, applied to the terminal before this returns
+    /// (for a surface with an external backend; see `RtSurface::external_io`).
+    ///
+    /// This runs on the thread that drains the app mailbox, so it never waits
+    /// for room there: messages that do not fit stay queued in order and go
+    /// on the next feed or app tick ([`Surface::flush_output`]).
+    pub fn feed(&self, bytes: &[u8]) {
+        self.output.try_flush();
+        if !self.output.process_output_nonblocking(bytes) {
+            // Full: make sure a tick comes to drain it and flush the rest.
+            self.app.mailbox.wake();
+        }
+    }
+
+    /// Deliver what a feed left queued, as far as there is room. The app
+    /// calls this after each drain of its mailbox.
+    pub fn flush_output(&self) {
+        if self.external {
+            self.output.try_flush();
+        }
+    }
+
     /// The current derived config (cheap `Rc` clone; no borrow is kept).
     #[must_use]
     pub fn cfg(&self) -> Rc<DerivedConfig> {
@@ -702,6 +749,7 @@ impl Surface {
         if self.readonly.get() && matches!(msg, IoMessage::Write(_)) {
             return;
         }
+        let msg = as_input(msg);
         self.io_mailbox.send(msg);
         self.io_mailbox.notify();
     }
@@ -717,6 +765,7 @@ impl Surface {
         if self.readonly.get() && matches!(msg, IoMessage::Write(_)) {
             return guard;
         }
+        let msg = as_input(msg);
         let guard = self
             .io_mailbox
             .send_locked(msg, &self.renderer_state, guard);

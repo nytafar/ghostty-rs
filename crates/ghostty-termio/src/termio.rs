@@ -257,6 +257,34 @@ impl Output {
         }
     }
 
+    /// Like [`Output::process_output`], but never waits for a receiver to
+    /// make room: what does not fit stays queued, in order, until
+    /// [`Output::try_flush`]. For an embedder that feeds on the thread that
+    /// drains the surface mailbox (gjetr). True if nothing is left queued.
+    pub fn process_output_nonblocking(&self, buf: &[u8]) -> bool {
+        let mut term = self.state.lock_terminal();
+        let inspector = term.state().inspector.clone();
+        let mut inner = self.inner();
+        self.process_output_locked(&mut term, &mut inner, buf, inspector.as_deref());
+        drop(term);
+        self.flush_locked(&mut inner)
+    }
+
+    /// Deliver what [`Output::process_output_nonblocking`] left queued, as
+    /// far as there is room. True if nothing is left.
+    pub fn try_flush(&self) -> bool {
+        let mut inner = self.inner();
+        self.flush_locked(&mut inner)
+    }
+
+    fn flush_locked(&self, inner: &mut OutputInner) -> bool {
+        let done = inner.stream.state.try_flush_outbox();
+        if inner.stream.state.take_termio_messaged() {
+            self.mailbox.notify();
+        }
+        done
+    }
+
     /// Process output from the pty but the lock is already held.
     fn process_output_locked(
         &self,
@@ -524,7 +552,7 @@ impl Termio {
 
         // If we have inputs, then queue them all up.
         for input in inputs {
-            self.queue_write(&mut data, &input, false);
+            self.queue_input(&mut data, &input, false);
         }
 
         Ok(data)
@@ -550,6 +578,12 @@ impl Termio {
     /// mailbox messages instead.
     pub fn queue_write(&mut self, td: &mut ThreadData, data: &[u8], linefeed: bool) {
         self.backend.queue_write(&mut td.backend, data, linefeed);
+    }
+
+    /// Like [`Termio::queue_write`] for bytes from the person rather than
+    /// from the terminal (gjetr: the external backend tells them apart).
+    pub fn queue_input(&mut self, td: &mut ThreadData, data: &[u8], linefeed: bool) {
+        self.backend.queue_input(&mut td.backend, data, linefeed);
     }
 
     /// Update the configuration.
@@ -722,7 +756,7 @@ impl Termio {
         }
 
         // If we reached here it means we're at a prompt, so we send a form-feed.
-        self.queue_write(td, &[0x0C], false);
+        self.queue_input(td, &[0x0C], false);
     }
 
     /// Scroll the viewport

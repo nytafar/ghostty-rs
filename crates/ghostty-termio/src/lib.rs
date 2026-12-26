@@ -24,6 +24,7 @@ pub mod backend;
 pub mod command;
 #[cfg_attr(windows, path = "exec_windows.rs")]
 pub mod exec;
+pub mod external;
 pub mod mailbox;
 pub mod message;
 pub mod options;
@@ -46,6 +47,7 @@ pub mod windows_args;
 pub use backend::Backend;
 pub use command::Command;
 pub use exec::Exec;
+pub use external::External;
 pub use mailbox::Mailbox;
 pub use message::Message;
 pub use options::Options;

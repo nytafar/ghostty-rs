@@ -82,6 +82,11 @@ pub enum Message {
 
     /// Write data to the pty (`write_small` / `write_stable` / `write_alloc`).
     Write(WriteReq),
+
+    /// Bytes from the person (keys, pastes, mouse reports), sent by the
+    /// surface. `Write` is what the terminal itself writes (gjetr: the
+    /// external backend tells the two apart).
+    Input(WriteReq),
 }
 
 impl Message {

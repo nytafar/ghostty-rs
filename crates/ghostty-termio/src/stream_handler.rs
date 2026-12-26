@@ -267,6 +267,27 @@ impl HandlerState {
         outbox.deliver(&self.termio_mailbox, &*self.surface_mailbox);
     }
 
+    /// Deliver the spilled messages as far as the receivers have room now,
+    /// in order, without waiting; the rest stay spilled, and later messages
+    /// queue behind them. True if all went (gjetr: the external backend feeds
+    /// on the thread that drains the surface mailbox, so it must not wait).
+    pub fn try_flush_outbox(&mut self) -> bool {
+        while let Some(msg) = self.outbox_termio.pop_front() {
+            if let Err(msg) = self.termio_mailbox.try_send(msg) {
+                self.outbox_termio.push_front(msg);
+                break;
+            }
+            self.termio_messaged = true;
+        }
+        while let Some(msg) = self.outbox_surface.pop_front() {
+            if self.surface_mailbox.push(msg.clone(), Timeout::Instant) == 0 {
+                self.outbox_surface.push_front(msg);
+                break;
+            }
+        }
+        !self.has_outbox()
+    }
+
     /// Whether messages were written to the termio mailbox since the last
     /// call (and reset the flag), i.e. whether the IO thread needs a wakeup.
     pub fn take_termio_messaged(&mut self) -> bool {

@@ -330,6 +330,27 @@ pub trait RtSurface {
     fn create_scope_fn(&self) -> Option<CreateScopeFn> {
         None
     }
+    /// The program is not ours to start: when this is `Some`, the surface
+    /// runs no pty and no child. What the terminal sends (keys, pastes,
+    /// replies) goes to the sink, from the IO thread, and the embedder feeds
+    /// the program's output through `Surface::feed` (gjetr).
+    fn external_io(&self) -> Option<Arc<dyn ExternalIo>> {
+        None
+    }
+}
+
+/// Where an externally driven surface writes what the program is to read.
+/// Called from the IO thread, in the order the bytes are to be read.
+pub trait ExternalIo: Send + Sync {
+    fn write(&self, data: &[u8], origin: WriteOrigin);
+}
+
+/// Who wrote bytes for the program: the person (keys, pastes, mouse reports)
+/// or the terminal itself (answers to queries, reports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOrigin {
+    Input,
+    Reply,
 }
 
 /// `fn(pid, memory_high, tasks_max)`: `None` if there is no D-Bus

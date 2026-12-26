@@ -84,10 +84,14 @@ impl Thread {
             let mut handles: Vec<HANDLE> = Vec::with_capacity(3);
             handles.push(mailbox.wakeup().as_handle().as_raw_handle() as HANDLE);
             handles.push(self.stop.as_handle().as_raw_handle() as HANDLE);
-            let proc_idx = td.backend.as_exec().process_handle().map(|h| {
-                handles.push(h.as_raw_handle() as HANDLE);
-                handles.len() - 1
-            });
+            let proc_idx = td
+                .backend
+                .as_exec()
+                .and_then(|e| e.process_handle())
+                .map(|h| {
+                    handles.push(h.as_raw_handle() as HANDLE);
+                    handles.len() - 1
+                });
 
             // SAFETY: `handles` is a valid array of valid handles that stay
             // alive (owned by `mailbox`, `self` and `td`) during the wait.
@@ -125,7 +129,9 @@ impl Thread {
             }
 
             if proc_idx.is_some_and(signaled) {
-                td.backend.as_exec_mut().on_process_ready();
+                if let Some(e) = td.backend.as_exec_mut() {
+                    e.on_process_ready();
+                }
             }
 
             self.run_timers(io, td, Instant::now());
