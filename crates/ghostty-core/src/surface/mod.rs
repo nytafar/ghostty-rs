@@ -261,6 +261,9 @@ pub struct Surface {
     /// The render state (terminal + preedit + mouse) behind the renderer
     /// mutex (`renderer_state.mutex` in Zig).
     pub(crate) renderer_state: SharedState,
+    /// Where the program's output goes in (`Termio::output`); an embedder
+    /// with an external backend feeds it on the main thread.
+    output: Arc<ghostty_termio::termio::Output>,
 
     /// The renderer thread.
     pub(crate) renderer_handle: RendererHandle,
@@ -485,13 +488,22 @@ impl Surface {
                 ecfg.restore_rlimit = global::state().rlimits.nofile;
             }
 
-            let exec = Exec::new(ecfg)?;
-            let args = exec.args().to_vec();
+            let (backend, args) = match rt_surface.external_io() {
+                Some(sink) => (
+                    Backend::External(ghostty_termio::External::new(sink)),
+                    vec![],
+                ),
+                None => {
+                    let exec = Exec::new(ecfg)?;
+                    let args = exec.args().to_vec();
+                    (Backend::Exec(exec), args)
+                }
+            };
             let termio = Termio::init(IoOptions {
                 size,
                 full_config: &config,
                 config: IoDerivedConfig::new(&config),
-                backend: Backend::Exec(exec),
+                backend,
                 mailbox: io_mailbox.clone(),
                 renderer_wakeup,
                 renderer_mailbox: Arc::clone(&renderer_link) as Arc<dyn RendererMailbox>,
@@ -500,6 +512,7 @@ impl Surface {
             (termio, args)
         };
         let renderer_state = Arc::clone(termio.renderer_state());
+        let output = Arc::clone(termio.output());
 
         // Create the renderer thread
         let mut render_thread = ghostty_renderer::Thread::new(
@@ -534,6 +547,7 @@ impl Surface {
             }),
             renderer,
             renderer_state,
+            output,
             renderer_handle,
             renderer_thread: RefCell::new(None),
             io_mailbox,
@@ -657,6 +671,17 @@ impl Surface {
     #[must_use]
     pub fn id(&self) -> SurfaceId {
         self.id
+    }
+
+    /// The program's output, applied to the terminal before this returns
+    /// (for a surface with an external backend; see `RtSurface::external_io`).
+    ///
+    /// Trial finding: on the thread that ticks the app this can deadlock.
+    /// Surface messages that do not fit the app mailbox (64) spill into an
+    /// outbox that `Output::process_output` delivers with `Timeout::Forever`,
+    /// and only this thread drains that mailbox.
+    pub fn feed(&self, bytes: &[u8]) {
+        self.output.process_output(bytes);
     }
 
     /// The current derived config (cheap `Rc` clone; no borrow is kept).
