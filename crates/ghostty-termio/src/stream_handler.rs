@@ -224,12 +224,33 @@ impl HandlerState {
     fn surface_message_writer(&mut self, msg: SurfaceMessage) {
         // See message_writer: preserve order if we already spilled.
         if !self.outbox_surface.is_empty() {
-            self.outbox_surface.push_back(msg);
+            self.spill_surface(msg);
             return;
         }
         if self.surface_mailbox.push(msg.clone(), Timeout::Instant) == 0 {
-            self.outbox_surface.push_back(msg);
+            self.spill_surface(msg);
         }
+    }
+
+    /// Spill a surface message. A state that only its last value matters for
+    /// (title, working folder, mouse shape, progress) replaces the same kind
+    /// right before it, and a bell after a bell is one bell, so a long replay
+    /// of title changes queues one (gjetr: the external backend's feed can
+    /// spill many before the app thread drains).
+    fn spill_surface(&mut self, msg: SurfaceMessage) {
+        use SurfaceMessage as M;
+        let last_wins = matches!(
+            msg,
+            M::SetTitle(_) | M::PwdChange(_) | M::SetMouseShape(_) | M::ProgressReport(_) | M::RingBell
+        );
+        if last_wins
+            && let Some(back) = self.outbox_surface.back_mut()
+            && std::mem::discriminant(back) == std::mem::discriminant(&msg)
+        {
+            *back = msg;
+            return;
+        }
+        self.outbox_surface.push_back(msg);
     }
 
     fn message_writer(&mut self, msg: Message) {
@@ -243,6 +264,21 @@ impl HandlerState {
             self.termio_mailbox.notify();
             self.outbox_termio.push_back(msg);
         }
+    }
+
+    /// True if messages for the surface did not fit in its mailbox yet.
+    pub fn has_surface_outbox(&self) -> bool {
+        !self.outbox_surface.is_empty()
+    }
+
+    /// Queue `msg` behind spilled termio messages, if there are any (see
+    /// `Output::queue_behind`).
+    pub fn queue_termio_behind(&mut self, msg: Message) -> Result<(), Message> {
+        if self.outbox_termio.is_empty() {
+            return Err(msg);
+        }
+        self.outbox_termio.push_back(msg);
+        Ok(())
     }
 
     /// True if there are messages that did not fit in a mailbox yet.

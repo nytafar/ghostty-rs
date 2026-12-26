@@ -25,6 +25,10 @@ impl External {
         External { sink }
     }
 
+    pub fn fence(&mut self, token: u64) {
+        self.sink.fence(token);
+    }
+
     pub fn queue_write(&mut self, data: &[u8], linefeed: bool, origin: WriteOrigin) {
         if data.is_empty() {
             return;

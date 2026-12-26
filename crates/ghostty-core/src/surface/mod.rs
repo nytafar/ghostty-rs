@@ -162,10 +162,54 @@ impl RendererMailbox for RendererLink {
     }
 }
 
+/// What other threads tell the surface that only its last value matters
+/// for, kept here when the app mailbox has no room, and delivered on the
+/// next tick ([`Surface::after_drain`]). A message is still sent each time;
+/// whoever handles it takes the value from here, so an older value can never
+/// arrive after a newer one (gjetr: nothing waits for room in the mailbox).
+#[derive(Default)]
+pub(crate) struct Pending {
+    redraw: std::sync::atomic::AtomicBool,
+    health: std::sync::Mutex<Option<Health>>,
+    search_total: std::sync::Mutex<Option<Option<usize>>>,
+    search_selected: std::sync::Mutex<Option<Option<usize>>>,
+}
+
+fn take<T>(m: &std::sync::Mutex<Option<T>>) -> Option<T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+}
+
+impl Pending {
+    /// Keep `value`, then send `msg` (which carries no value that counts);
+    /// if it does not fit, ask for a tick.
+    pub(crate) fn send<T>(
+        slot: &std::sync::Mutex<Option<T>>,
+        value: T,
+        mailbox: &Mailbox,
+        msg: AppMessage,
+    ) {
+        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+        if mailbox.push(msg, Timeout::Instant) == 0 {
+            mailbox.wake();
+        }
+    }
+
+    pub(crate) fn set_search_total(&self, mailbox: &Mailbox, surface: SurfaceId, v: Option<usize>) {
+        let msg = AppMessage::SurfaceMessage { surface, message: Message::SearchTotal(v) };
+        Self::send(&self.search_total, v, mailbox, msg);
+    }
+
+    pub(crate) fn set_search_selected(&self, mailbox: &Mailbox, surface: SurfaceId, v: Option<usize>) {
+        let msg = AppMessage::SurfaceMessage { surface, message: Message::SearchSelected(v) };
+        Self::send(&self.search_selected, v, mailbox, msg);
+    }
+}
+
 /// What the renderer needs from us (thread-safe, non-blocking).
 struct HostImpl {
     id: SurfaceId,
     mailbox: Mailbox,
+    pending: Arc<Pending>,
 }
 
 impl RendererHost for HostImpl {
@@ -180,19 +224,25 @@ impl RendererHost for HostImpl {
     }
 
     fn renderer_health(&self, health: Health) {
-        self.mailbox.push(
-            AppMessage::SurfaceMessage {
-                surface: self.id,
-                message: Message::RendererHealth(health),
-            },
-            Timeout::Forever,
-        );
+        // GTK draws on the app thread, so this must not wait for room.
+        let msg = AppMessage::SurfaceMessage {
+            surface: self.id,
+            message: Message::RendererHealth(health),
+        };
+        Pending::send(&self.pending.health, health, &self.mailbox, msg);
     }
 
     fn redraw_surface(&self) -> bool {
-        self.mailbox
+        let sent = self
+            .mailbox
             .push(AppMessage::RedrawSurface(self.id), Timeout::Instant)
-            > 0
+            > 0;
+        if !sent {
+            // The frame is built; it must not stay undrawn for want of room.
+            self.pending.redraw.store(true, std::sync::atomic::Ordering::Release);
+            self.mailbox.wake();
+        }
+        sent
     }
 }
 
@@ -274,6 +324,8 @@ pub struct Surface {
     output: Arc<ghostty_termio::termio::Output>,
     /// The program runs elsewhere (`RtSurface::external_io`).
     external: bool,
+    /// See [`Pending`].
+    pub(crate) pending: Arc<Pending>,
 
     /// The renderer thread.
     pub(crate) renderer_handle: RendererHandle,
@@ -429,9 +481,11 @@ impl Surface {
 
         let worker_mailbox = app.mailbox.scoped();
         let app_mailbox = worker_mailbox.mailbox();
+        let pending = Arc::new(Pending::default());
         let host: Arc<dyn RendererHost> = Arc::new(HostImpl {
             id,
             mailbox: app_mailbox.clone(),
+            pending: Arc::clone(&pending),
         });
 
         // The renderer itself.
@@ -559,6 +613,7 @@ impl Surface {
             renderer_state,
             output,
             external: rt_surface.external_io().is_some(),
+            pending,
             renderer_handle,
             renderer_thread: RefCell::new(None),
             io_mailbox,
@@ -689,7 +744,12 @@ impl Surface {
     ///
     /// This runs on the thread that drains the app mailbox, so it never waits
     /// for room there: messages that do not fit stay queued in order and go
-    /// on the next feed or app tick ([`Surface::flush_output`]).
+    /// on the next feed or app tick ([`Surface::after_drain`]).
+    ///
+    /// Answers come in the order they were asked, except those the surface
+    /// itself makes (a title report, an OSC 52 read): they go by way of the
+    /// app thread, so `CSI 21 t` then `CSI 5 n` can answer the second first.
+    /// Ghostty does the same over a pty.
     pub fn feed(&self, bytes: &[u8]) {
         self.output.try_flush();
         if !self.output.process_output_nonblocking(bytes) {
@@ -698,12 +758,33 @@ impl Surface {
         }
     }
 
-    /// Deliver what a feed left queued, as far as there is room. The app
-    /// calls this after each drain of its mailbox.
-    pub fn flush_output(&self) {
+    /// Deliver what waited for room in the app mailbox: what a feed left
+    /// queued, and the [`Pending`] values. The app calls this after each
+    /// drain of its mailbox.
+    pub fn after_drain(&self) {
         if self.external {
             self.output.try_flush();
         }
+        if self.pending.redraw.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.perform(RtAction::Render);
+        }
+        if let Some(health) = take(&self.pending.health) {
+            self.update_renderer_health(health);
+        }
+        if let Some(v) = take(&self.pending.search_total) {
+            self.perform(RtAction::SearchTotal(ghostty_apprt::action::SearchTotal { total: v }));
+        }
+        if let Some(v) = take(&self.pending.search_selected) {
+            self.perform(RtAction::SearchSelected(ghostty_apprt::action::SearchSelected {
+                selected: v,
+            }));
+        }
+    }
+
+    /// Ask the IO thread to tell the external sink when everything queued
+    /// before now has been written (`ExternalIo::fence`).
+    pub fn fence(&self, token: u64) {
+        self.send_io(IoMessage::Fence(token));
     }
 
     /// The current derived config (cheap `Rc` clone; no borrow is kept).
@@ -749,7 +830,32 @@ impl Surface {
         if self.readonly.get() && matches!(msg, IoMessage::Write(_)) {
             return;
         }
-        let msg = as_input(msg);
+        self.send_io(as_input(msg));
+    }
+
+    /// Like [`Surface::queue_io`] for the terminal's own answers (a title
+    /// report, an OSC 52 read): they stay `Write`, not the person's `Input`.
+    pub(crate) fn queue_reply(&self, msg: IoMessage) {
+        if self.readonly.get() && matches!(msg, IoMessage::Write(_)) {
+            return;
+        }
+        self.send_io(msg);
+    }
+
+    /// Send to the IO thread; behind what a feed left queued, if anything
+    /// (an external surface), so nothing overtakes it.
+    fn send_io(&self, msg: IoMessage) {
+        let msg = if self.external {
+            match self.output.queue_behind(msg) {
+                Ok(()) => {
+                    self.io_mailbox.notify();
+                    return;
+                }
+                Err(msg) => msg,
+            }
+        } else {
+            msg
+        };
         self.io_mailbox.send(msg);
         self.io_mailbox.notify();
     }
@@ -766,6 +872,17 @@ impl Surface {
             return guard;
         }
         let msg = as_input(msg);
+        let msg = if self.external {
+            match self.output.queue_behind(msg) {
+                Ok(()) => {
+                    self.io_mailbox.notify();
+                    return guard;
+                }
+                Err(msg) => msg,
+            }
+        } else {
+            msg
+        };
         let guard = self
             .io_mailbox
             .send_locked(msg, &self.renderer_state, guard);
@@ -942,7 +1059,7 @@ impl Surface {
                     ]
                     .concat(),
                 };
-                self.queue_io(IoMessage::write_req(data.as_slice()));
+                self.queue_reply(IoMessage::write_req(data.as_slice()));
             }
 
             Message::ColorChange(change) => {
@@ -1016,7 +1133,11 @@ impl Surface {
                 self.show_desktop_notification(notification.title(), notification.body());
             }
 
-            Message::RendererHealth(health) => self.update_renderer_health(health),
+            Message::RendererHealth(_) => {
+                if let Some(health) = take(&self.pending.health) {
+                    self.update_renderer_health(health);
+                }
+            }
 
             Message::Scrollbar(scrollbar) => self.update_scrollbar(scrollbar),
 
@@ -1067,13 +1188,18 @@ impl Surface {
                 }));
             }
 
-            Message::SearchTotal(v) => {
-                self.perform(RtAction::SearchTotal(ghostty_apprt::action::SearchTotal {
-                    total: v,
-                }));
+            Message::SearchTotal(_) => {
+                if let Some(v) = take(&self.pending.search_total) {
+                    self.perform(RtAction::SearchTotal(ghostty_apprt::action::SearchTotal {
+                        total: v,
+                    }));
+                }
             }
 
-            Message::SearchSelected(v) => {
+            Message::SearchSelected(_) => {
+                let Some(v) = take(&self.pending.search_selected) else {
+                    return Ok(());
+                };
                 self.perform(RtAction::SearchSelected(
                     ghostty_apprt::action::SearchSelected { selected: v },
                 ));

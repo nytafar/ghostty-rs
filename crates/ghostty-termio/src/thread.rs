@@ -401,7 +401,15 @@ impl Thread {
                 Message::Focused(v) => io.focus_gained(td, v),
                 Message::Write(w) => io.queue_write(td, w.slice(), self.flags.linefeed_mode),
                 Message::Input(w) => io.queue_input(td, w.slice(), self.flags.linefeed_mode),
+                Message::Fence(token) => io.fence(td, token),
             }
+        }
+
+        // An external surface's feed may have left messages for us queued
+        // when this mailbox was full; there is room now, and the feeding
+        // thread may not come back for a while (gjetr).
+        if td.backend.kind() == crate::backend::Kind::External {
+            io.output().try_flush();
         }
 
         // Trigger a redraw after we've drained so we don't waste cyces

@@ -89,6 +89,8 @@ pub struct Mailbox {
     tx: Sender<Message>,
     waker: Arc<dyn Waker>,
     cancelled: Receiver<()>,
+    /// The thread that drains it: there a push never waits for room.
+    app_thread: std::thread::ThreadId,
 }
 
 impl std::fmt::Debug for Mailbox {
@@ -133,6 +135,18 @@ impl Mailbox {
     /// Sends selected concurrently with scope closure may still enqueue, but
     /// cannot remain blocked. Calls after closure always prefer cancellation.
     pub fn push(&self, msg: Message, timeout: Timeout) -> usize {
+        // Only the app thread makes room, so on that thread a push that
+        // waits for room waits forever. It does not wait there: a full queue
+        // drops the message and asks for a tick. Callers on the app thread
+        // that cannot lose a message keep it themselves until the tick
+        // (gjetr: `Surface::after_drain`).
+        let timeout = if !matches!(timeout, Timeout::Instant)
+            && std::thread::current().id() == self.app_thread
+        {
+            Timeout::Instant
+        } else {
+            timeout
+        };
         let ok = match timeout {
             Timeout::Instant => crossbeam_channel::select_biased! {
                 recv(self.cancelled) -> _ => false,
@@ -150,6 +164,10 @@ impl Mailbox {
             },
         };
         if !ok {
+            if std::thread::current().id() == self.app_thread {
+                log::warn!("app mailbox full on the app thread; not waiting on ourselves");
+                self.waker.wake();
+            }
             return 0;
         }
 
@@ -174,6 +192,9 @@ impl AppMailbox<SurfaceId> for Mailbox {
         timeout: Timeout,
     ) -> usize {
         self.push(Message::SurfaceMessage { surface, message }, timeout)
+    }
+    fn wake(&self) {
+        self.waker.wake();
     }
 }
 
@@ -280,6 +301,7 @@ impl App {
                     tx,
                     waker,
                     cancelled: crossbeam_channel::never(),
+                    app_thread: std::thread::current().id(),
                 },
                 mailbox_rx: rx,
                 font_grid_set,
@@ -589,9 +611,9 @@ impl CoreApp for App {
         // Drain our mailbox
         self.drain_mailbox(rt);
 
-        // Surfaces fed from outside queue what did not fit; there is room now.
+        // There is room now: surfaces deliver what waited for it (gjetr).
         for surface in self.state.surfaces() {
-            surface.flush_output();
+            surface.after_drain();
         }
         Ok(())
     }
@@ -746,6 +768,7 @@ mod tests {
             tx,
             waker: Arc::new(CountingWaker::default()),
             cancelled: crossbeam_channel::never(),
+            app_thread: std::thread::current().id(),
         };
         let mut closing = mailbox.scoped();
         let other = mailbox.scoped();
@@ -791,6 +814,30 @@ mod tests {
         let abandoned = other.mailbox();
         drop(other); // also cancels failed/partial surface initialization
         assert_eq!(abandoned.push(Message::Quit, Timeout::Forever), 0);
+    }
+
+    /// On the thread that drains it, a full mailbox does not wait for room
+    /// (that would be forever): the push fails at once and asks for a tick.
+    #[test]
+    fn a_full_mailbox_never_waits_on_the_app_thread() {
+        let waker = Arc::new(CountingWaker::default());
+        let app = App::new(waker.clone()).unwrap();
+        let mailbox = app.mailbox();
+        for _ in 0..MAILBOX_CAPACITY {
+            assert_ne!(mailbox.push(Message::OpenConfig, Timeout::Instant), 0);
+        }
+        let woke = waker.0.load(Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        assert_eq!(mailbox.push(Message::Quit, Timeout::Forever), 0);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(waker.0.load(Ordering::Relaxed), woke + 1, "a tick is asked for");
+        // Another thread still waits for room, as before.
+        let other = mailbox.clone();
+        let t = std::thread::spawn(move || other.push(Message::Quit, Timeout::Forever));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!t.is_finished());
+        assert!(app.state.mailbox_rx.try_recv().is_ok());
+        assert_ne!(t.join().unwrap(), 0);
     }
 
     /// Refill the mailbox during each callback, like a renderer producing

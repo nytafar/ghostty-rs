@@ -16,6 +16,8 @@ use ghostty_renderer::message::Message as RendererMessage;
 /// (a full queue, an expired timeout, or shutdown cancellation).
 pub trait SurfaceMailbox: Send + Sync {
     fn push(&self, msg: SurfaceMessage, timeout: Timeout) -> usize;
+    /// Ask the surface's thread for a tick (see `AppMailbox::wake`).
+    fn wake(&self) {}
 }
 
 impl<S, A> SurfaceMailbox for ApprtMailbox<S, A>
@@ -25,6 +27,9 @@ where
 {
     fn push(&self, msg: SurfaceMessage, timeout: Timeout) -> usize {
         ApprtMailbox::push(self, msg, timeout)
+    }
+    fn wake(&self) {
+        self.app.wake();
     }
 }
 

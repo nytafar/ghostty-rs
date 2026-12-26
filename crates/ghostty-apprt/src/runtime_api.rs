@@ -341,8 +341,15 @@ pub trait RtSurface {
 
 /// Where an externally driven surface writes what the program is to read.
 /// Called from the IO thread, in the order the bytes are to be read.
+///
+/// Neither method may block: some writes (size reports) are made with the
+/// terminal locked, so a sink that waits for the main thread can deadlock
+/// against a main thread that feeds or reads the terminal. Queue and return.
 pub trait ExternalIo: Send + Sync {
     fn write(&self, data: &[u8], origin: WriteOrigin);
+    /// Everything queued before `Surface::fence(token)` has been written
+    /// (gjetr: to drop answers meant for a program that is gone).
+    fn fence(&self, _token: u64) {}
 }
 
 /// Who wrote bytes for the program: the person (keys, pastes, mouse reports)

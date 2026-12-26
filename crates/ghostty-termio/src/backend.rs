@@ -104,6 +104,13 @@ impl Backend {
         }
     }
 
+    /// See `Termio::fence`.
+    pub fn fence(&mut self, _td: &mut ThreadData, token: u64) {
+        if let Backend::External(e) = self {
+            e.fence(token);
+        }
+    }
+
     /// See `Termio::queue_input`.
     pub fn queue_input(&mut self, td: &mut ThreadData, data: &[u8], linefeed: bool) {
         match (self, td) {

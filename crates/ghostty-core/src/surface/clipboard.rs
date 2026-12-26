@@ -337,7 +337,7 @@ impl Surface {
         buf.extend_from_slice(STANDARD.encode(data).as_bytes());
         buf.extend_from_slice(b"\x1b\\");
 
-        self.queue_io(IoMessage::write_req(&buf));
+        self.queue_reply(IoMessage::write_req(&buf));
         Ok(())
     }
 

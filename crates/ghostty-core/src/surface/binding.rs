@@ -31,10 +31,8 @@ use ghostty_apprt::{
     },
     runtime_api::{CoreError, RtApp, SurfaceId},
     structs::{Clipboard, ClipboardRequest},
-    surface::Message as SurfaceMessage,
 };
 use ghostty_config::types_a::NonNativeFullscreen;
-use ghostty_datastruct::blocking_queue::Timeout;
 use ghostty_input::binding::{
     Action,
     AdjustSelection,
@@ -110,7 +108,8 @@ impl Search {
     fn start(surface: &Surface) -> Result<Search, CoreError> {
         let renderer = surface.renderer_handle.clone();
         let mailbox = surface.surface_mailbox();
-        let cb = Arc::new(move |event: Event| search_callback(&renderer, &mailbox, event));
+        let pending = Arc::clone(&surface.pending);
+        let cb = Arc::new(move |event: Event| search_callback(&renderer, &mailbox, &pending, event));
         let (handle, thread) = SearchThread::spawn(SearchOptions {
             terminal: Arc::new(StateLock(Arc::clone(&surface.renderer_state))),
             event_cb: Some(cb),
@@ -139,11 +138,17 @@ impl Search {
 ///
 /// IMPORTANT: this runs on the SEARCH THREAD! It must only touch things that
 /// are safe from any thread.
+///
+/// Counts go through [`super::Pending`]: the thread is joined on the main
+/// thread (`Search::deinit`), so it must never wait for room in the app
+/// mailbox that only the main thread drains (gjetr).
 fn search_callback(
     renderer: &RendererHandle,
     mailbox: &ghostty_apprt::surface::Mailbox<SurfaceId, AppMailbox>,
+    pending: &super::Pending,
     event: Event,
 ) {
+    let (app, id) = (&mailbox.app, mailbox.surface);
     match event {
         Event::ViewportMatches(matches) => {
             renderer.send(RendererMessage::SearchViewportMatches(matches));
@@ -154,21 +159,18 @@ fn search_callback(
                 renderer.send(RendererMessage::SearchSelectedMatch(Some(sel.highlight)));
 
                 // Send the selected index to the surface mailbox
-                mailbox.push(
-                    SurfaceMessage::SearchSelected(Some(sel.idx)),
-                    Timeout::Forever,
-                );
+                pending.set_search_selected(app, id, Some(sel.idx));
             } else {
                 // Reset our selected match
                 renderer.send(RendererMessage::SearchSelectedMatch(None));
 
                 // Reset the selected index
-                mailbox.push(SurfaceMessage::SearchSelected(None), Timeout::Forever);
+                pending.set_search_selected(app, id, None);
             }
         }
 
         Event::TotalMatches(total) => {
-            mailbox.push(SurfaceMessage::SearchTotal(Some(total)), Timeout::Forever);
+            pending.set_search_total(app, id, Some(total));
         }
 
         // When we quit, tell our renderer to reset any search state.
@@ -177,8 +179,8 @@ fn search_callback(
             renderer.send(RendererMessage::SearchViewportMatches(Vec::new()));
 
             // Reset search totals in the surface
-            mailbox.push(SurfaceMessage::SearchTotal(None), Timeout::Forever);
-            mailbox.push(SurfaceMessage::SearchSelected(None), Timeout::Forever);
+            pending.set_search_total(app, id, None);
+            pending.set_search_selected(app, id, None);
         }
 
         // Unhandled, so far.

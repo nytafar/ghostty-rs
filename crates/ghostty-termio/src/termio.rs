@@ -282,7 +282,20 @@ impl Output {
         if inner.stream.state.take_termio_messaged() {
             self.mailbox.notify();
         }
+        // What is left for the surface waits for a tick of its thread to make
+        // room; make sure one comes. (What is left for termio is flushed by
+        // the IO thread after its next drain.)
+        if inner.stream.state.has_surface_outbox() {
+            self.surface_mailbox.wake();
+        }
         done
+    }
+
+    /// Queue `msg` for the IO thread behind messages a feed left queued, so
+    /// it cannot overtake them; `Err` gives it back when nothing is queued
+    /// and it can be sent directly (gjetr).
+    pub fn queue_behind(&self, msg: Message) -> Result<(), Message> {
+        self.inner().stream.state.queue_termio_behind(msg)
     }
 
     /// Process output from the pty but the lock is already held.
@@ -578,6 +591,11 @@ impl Termio {
     /// mailbox messages instead.
     pub fn queue_write(&mut self, td: &mut ThreadData, data: &[u8], linefeed: bool) {
         self.backend.queue_write(&mut td.backend, data, linefeed);
+    }
+
+    /// See [`Message::Fence`].
+    pub fn fence(&mut self, td: &mut ThreadData, token: u64) {
+        self.backend.fence(&mut td.backend, token);
     }
 
     /// Like [`Termio::queue_write`] for bytes from the person rather than

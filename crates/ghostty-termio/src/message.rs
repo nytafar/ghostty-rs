@@ -87,6 +87,10 @@ pub enum Message {
     /// surface. `Write` is what the terminal itself writes (gjetr: the
     /// external backend tells the two apart).
     Input(WriteReq),
+
+    /// Everything before this has been written: the external backend tells
+    /// its sink (`ExternalIo::fence`); others ignore it (gjetr).
+    Fence(u64),
 }
 
 impl Message {

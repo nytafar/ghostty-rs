@@ -178,6 +178,9 @@ pub trait AppMailbox<S> {
     /// Push a surface-directed message to the app thread. Returns the queue
     /// size after the push; zero means the push failed.
     fn push_surface_message(&self, surface: S, message: Message, timeout: Timeout) -> usize;
+    /// Wake the app thread for a tick without a message (gjetr: something
+    /// waits for room that only a tick makes).
+    fn wake(&self) {}
 }
 
 /// A surface mailbox.
