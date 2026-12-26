@@ -30,7 +30,7 @@ impl Waker for NopWaker {
 }
 
 #[derive(Default)]
-struct Sink(Mutex<Vec<(WriteOrigin, Vec<u8>)>>);
+struct Sink(Mutex<Vec<(WriteOrigin, Vec<u8>)>>, Mutex<Vec<u64>>);
 impl ExternalIo for Sink {
     fn write(&self, data: &[u8], origin: WriteOrigin) {
         let mut all = self.0.lock().unwrap();
@@ -40,17 +40,43 @@ impl ExternalIo for Sink {
             _ => all.push((origin, data.to_vec())),
         }
     }
+    fn fence(&self, token: u64) {
+        // Where in the writes the fence fell: how many bytes came before it.
+        let before = self.0.lock().unwrap().iter().map(|(_, d)| d.len() as u64).sum::<u64>();
+        self.1.lock().unwrap().extend([token, before]);
+    }
+}
+
+/// Run `f`, failing the test (the whole process) if it has not returned in
+/// `secs`: a feed that waits on itself must fail, not hang.
+fn within<T>(secs: u64, what: &str, f: impl FnOnce() -> T) -> T {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let what = what.to_owned();
+    let dog = std::thread::spawn(move || {
+        if wait.recv_timeout(Duration::from_secs(secs)).is_err() {
+            eprintln!("hung: {what}");
+            std::process::abort();
+        }
+    });
+    let out = f();
+    done.send(()).unwrap();
+    dog.join().unwrap();
+    out
 }
 
 struct Rt {
     gl: Rc<Headless>,
     sink: Arc<Sink>,
     title: RefCell<Option<String>>,
+    /// Every title, in the order it came.
+    titles: RefCell<Vec<String>>,
 }
 impl RtApp for Rt {
     fn perform_action(&self, _t: Target<SurfaceId>, a: Action) -> bool {
         if let Action::SetTitle(t) = a {
-            *self.title.borrow_mut() = Some(t.title.to_text_lossy());
+            let t = t.title.to_text_lossy();
+            self.titles.borrow_mut().push(t.clone());
+            *self.title.borrow_mut() = Some(t);
         }
         true
     }
@@ -98,6 +124,10 @@ struct Harness {
 }
 
 fn harness() -> Option<Harness> {
+    harness_with(&[])
+}
+
+fn harness_with(extra: &[&str]) -> Option<Harness> {
     let gl = match Headless::new() {
         Ok(g) => Rc::new(g),
         Err(e) => {
@@ -110,11 +140,14 @@ fn harness() -> Option<Harness> {
         gl: gl.clone(),
         sink: Arc::default(),
         title: RefCell::default(),
+        titles: RefCell::default(),
     });
     let mut config = Config::new_default();
     let args: Vec<String> = ["--config-default-files=false", "--cursor-style-blink=false"]
-        .map(String::from)
-        .to_vec();
+        .iter()
+        .chain(extra)
+        .map(|a| (*a).to_owned())
+        .collect();
     config
         .load_iter(&mut ghostty_config::cli_args::VecIterator::new(args))
         .unwrap();
@@ -154,7 +187,10 @@ fn text_is_in_the_terminal_when_feed_returns() {
 }
 
 /// More surface messages in one feed than the app mailbox holds: the feed
-/// returns, and the next ticks deliver the rest in order.
+/// returns at once, a second feed while they wait queues behind them, and the
+/// ticks deliver them in order. Spilled title changes in a row are one (the
+/// last: here "after" takes the place of "title 299"), so none comes twice or
+/// out of order, and the last always arrives.
 #[test]
 fn one_feed_with_many_titles_does_not_wait_on_itself() {
     let Some(h) = harness() else { return };
@@ -162,15 +198,72 @@ fn one_feed_with_many_titles_does_not_wait_on_itself() {
     for n in 0..300 {
         bytes.extend(format!("\x1b]2;title {n}\x07").bytes());
     }
-    let start = Instant::now();
-    h.surface.feed(&bytes);
-    assert!(start.elapsed() < Duration::from_secs(2), "feed waited");
-    h.until("the last title", |h| {
-        h.rt.title.borrow().as_deref() == Some("title 299")
-    });
-    // And a feed after the spill queues behind it, not before.
-    h.surface.feed(b"\x1b]2;after\x07");
+    within(5, "a feed of 300 titles", || h.surface.feed(&bytes));
+    within(5, "a feed behind the spill", || h.surface.feed(b"\x1b]2;after\x07"));
     h.until("the title after", |h| h.rt.title.borrow().as_deref() == Some("after"));
+    let titles = h.rt.titles.borrow().clone();
+    let (last, numbered) = titles.split_last().unwrap();
+    assert_eq!(last, "after");
+    let n: Vec<usize> = numbered.iter().map(|t| t.strip_prefix("title ").unwrap().parse().unwrap()).collect();
+    assert!(n.windows(2).all(|w| w[0] < w[1]), "in order, none twice: {n:?}");
+    assert_eq!(&n[..10], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "what fit went as it was");
+    assert!(n.len() < 100, "the spill is bounded by coalescing: {} titles", n.len());
+
+    // The last of a spilled run always arrives.
+    let more: String = (0..300).map(|n| format!("\x1b]2;b {n}\x07")).collect();
+    within(5, "another feed of 300 titles", || h.surface.feed(more.as_bytes()));
+    h.until("the last title", |h| h.rt.title.borrow().as_deref() == Some("b 299"));
+}
+
+/// More answers in one feed than the IO mailbox holds, and nobody ticks: the
+/// IO thread makes room and sends the rest itself.
+#[test]
+fn answers_beyond_the_io_mailbox_arrive_without_a_tick() {
+    let Some(h) = harness() else { return };
+    let asks = "\x1b[5n".repeat(400);
+    within(5, "a feed of 400 questions", || h.surface.feed(asks.as_bytes()));
+    let start = Instant::now();
+    while h.written().first().map_or(0, |(_, d)| d.len()) < 400 * 4 {
+        assert!(start.elapsed() < Duration::from_secs(10), "answers stalled: {:?}", h.written().first().map(|(_, d)| d.len()));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(h.written(), vec![(WriteOrigin::Reply, b"\x1b[0n".repeat(400))]);
+}
+
+/// A key pressed while the feed's messages still wait comes after them: here
+/// after the switch to linefeed mode, so Enter is CR LF.
+#[test]
+fn input_does_not_overtake_what_a_feed_left_queued() {
+    let Some(h) = harness() else { return };
+    let mut asks = "\x1b[5n".repeat(200).into_bytes();
+    asks.extend(b"\x1b[20h");
+    within(5, "the feed", || h.surface.feed(&asks));
+    let enter = KeyEvent { action: KeyAction::Press, key: Key::Enter, ..KeyEvent::default() };
+    h.surface.key_callback(enter).unwrap();
+    h.until("enter", |h| h.written().last().is_some_and(|(o, _)| *o == WriteOrigin::Input));
+    assert_eq!(
+        h.written(),
+        vec![(WriteOrigin::Reply, b"\x1b[0n".repeat(200)), (WriteOrigin::Input, b"\r\n".to_vec())]
+    );
+}
+
+/// The title report is the terminal's answer, not the person's input.
+#[test]
+fn a_title_report_is_an_answer() {
+    let Some(h) = harness_with(&["--title-report=true"]) else { return };
+    h.surface.feed(b"\x1b[21t");
+    h.until("the report", |h| !h.written().is_empty());
+    assert_eq!(h.written(), vec![(WriteOrigin::Reply, b"\x1b]l\x1b\\".to_vec())]);
+}
+
+/// A fence comes after everything asked before it.
+#[test]
+fn a_fence_follows_what_was_asked_before_it() {
+    let Some(h) = harness() else { return };
+    h.surface.feed(b"\x1b[5n");
+    h.surface.fence(7);
+    h.until("the fence", |h| !h.rt.sink.1.lock().unwrap().is_empty());
+    assert_eq!(*h.rt.sink.1.lock().unwrap(), vec![7, 4], "the fence after the four bytes of the answer");
 }
 
 /// The terminal's answers and the person's keys reach the sink apart, and the
